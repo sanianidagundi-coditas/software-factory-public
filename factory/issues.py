@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -27,6 +28,10 @@ class IssueWatcher:
         self.seen: set[int] = set()
         self.enabled = True
         self._warned = False
+        self._lock = threading.Lock()  # the background poller and the pipeline share seen/_queue
+        self._queue: list[dict] = []  # found by the poller, not yet handed to the replanner
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
     @classmethod
     def for_repo(cls, repo: Path, log=print, remote: str = "origin") -> "IssueWatcher | None":
@@ -61,11 +66,51 @@ class IssueWatcher:
             return []
         return sorted((i for i in issues if isinstance(i.get("number"), int)), key=lambda i: i["number"])
 
-    def new_issues(self) -> list[dict]:
-        """Open issues not seen before, oldest first. Marks them seen."""
-        fresh = [i for i in self.open_issues() if i["number"] not in self.seen]
-        self.seen.update(i["number"] for i in fresh)
+    def fetch_into_queue(self) -> list[dict]:
+        """Look for issues nobody has seen yet and queue them. Returns the ones found just now."""
+        found = self.open_issues()
+        with self._lock:
+            known = self.seen | {i["number"] for i in self._queue}
+            fresh = [i for i in found if i["number"] not in known]
+            self._queue.extend(fresh)
         return fresh
+
+    def new_issues(self) -> list[dict]:
+        """Open issues not handed over before, oldest first (includes any the poller queued). Marks them seen."""
+        self.fetch_into_queue()
+        with self._lock:
+            out = sorted(self._queue, key=lambda i: i["number"])
+            self._queue.clear()
+            self.seen.update(i["number"] for i in out)
+        return out
+
+    def pending(self) -> int:
+        with self._lock:
+            return len(self._queue)
+
+    def start_polling(self, interval_s: float, on_new: Callable[[list[dict]], None] | None = None) -> None:
+        """Check GitHub every `interval_s` seconds from a background thread, also while a task is being
+        built. New issues are queued; the pipeline takes them at its next safe point. Never raises."""
+        if interval_s <= 0 or self._thread:
+            return
+
+        def loop() -> None:
+            while not self._stop.wait(interval_s):
+                try:
+                    fresh = self.fetch_into_queue()
+                    if fresh and on_new:
+                        on_new(fresh)
+                except Exception as e:  # never kill the poller
+                    self.log(f"issues: background check failed: {e}")
+
+        self._thread = threading.Thread(target=loop, name="issue-poller", daemon=True)
+        self._thread.start()
+
+    def stop_polling(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+            self._thread = None
 
     def comment(self, number: int, text: str) -> None:
         try:

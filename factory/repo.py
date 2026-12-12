@@ -155,9 +155,11 @@ UI_RULES_GLOBS = ["node_modules/*/agents/llms.txt", "node_modules/@*/*/agents/ll
                   "*/*/node_modules/*/agents/llms.txt", "*/*/node_modules/@*/*/agents/llms.txt"]
 
 
-def ui_rules(repo: Path, max_chars: int = 12000) -> str:
+def ui_rules(repo: Path, max_chars: int | None = None) -> str:
     """Rules for coding agents that UI libraries ship inside their package (agents/llms.txt).
-    Found by a generic search after install; deduplicated by package (a workspace may hold copies)."""
+    Found by a generic search after install; deduplicated by package (a workspace may hold copies).
+    The WHOLE file is given to the agents: a rule cut off at the end is a screen styled wrongly.
+    `max_chars` is only for callers that really need a cap."""
     seen: dict[str, Path] = {}
     for pattern in UI_RULES_GLOBS:
         for p in sorted(repo.glob(pattern)):
@@ -169,8 +171,52 @@ def ui_rules(repo: Path, max_chars: int = 12000) -> str:
         rel = p.relative_to(repo).as_posix()
         full = p.with_name("llms-full.txt")
         extra = f". Fuller rules: {full.relative_to(repo).as_posix()}" if full.exists() else ""
-        parts.append(f"===== {pkg} ({rel}){extra} =====\n{trim(read_text(p), max_chars)}")
+        text = read_text(p)
+        parts.append(f"===== {pkg} ({rel}){extra} =====\n{trim(text, max_chars) if max_chars else text}")
     return "\n\n".join(parts)
+
+
+def guess_serve(repo: Path) -> tuple[str, str]:
+    """Best guess of (serve command, web URL) from package.json when the scout found none.
+    ("", "") when there is nothing to guess from."""
+    import json
+    import re
+
+    def scripts_of(d: Path) -> dict:
+        try:
+            return json.loads((d / "package.json").read_text(encoding="utf-8")).get("scripts") or {}
+        except (OSError, ValueError):
+            return {}
+
+    def port_of(script: str, default: int) -> int:
+        m = re.search(r"(?:--port[= ]|-p[= ]|PORT=)(\d{2,5})", script)
+        return int(m.group(1)) if m else default
+
+    for d in [repo, *(repo / w for w in workspace_packages(repo))]:
+        sc = scripts_of(d)
+        for name in ("dev", "start", "serve"):
+            script = sc.get(name)
+            if not script:
+                continue
+            default = 3000
+            if "vite" in script:
+                default = 5173
+            elif "next" in script or "react-scripts" in script:
+                default = 3000
+            elif "ng serve" in script:
+                default = 4200
+            elif "nuxt" in script:
+                default = 3000
+            elif "webpack" in script:
+                default = 8080
+            rel = d.relative_to(repo).as_posix()
+            pm = "pnpm" if (repo / "pnpm-lock.yaml").exists() else ("yarn" if (repo / "yarn.lock").exists() else "npm")
+            run_ = f"{pm} run {name}" if pm != "pnpm" else f"pnpm run {name}"
+            cmd = run_ if rel == "." else f"{pm} --prefix {rel} run {name}" if pm == "npm" else f"cd {rel} && {run_}"
+            return cmd, f"http://localhost:{port_of(script, default)}"
+    if (repo / "manage.py").exists():
+        return "python manage.py runserver 8000", "http://localhost:8000"
+    return "", ""
 
 
 def read_text(path: Path) -> str:

@@ -69,6 +69,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fake-agents", help="Directory of canned agent responses (dry run, no model calls)")
     ap.add_argument("--floor-url", help="Factory Floor server, e.g. http://10.0.0.5:8787 "
                     "(default: FACTORY_FLOOR_URL; the token comes from FACTORY_TOKEN)")
+    ap.add_argument("--fresh", action="store_true",
+                    help="Ignore the saved state in .factory/ (plan, baseline, finished tasks). Without it, a "
+                         "restart on the same repo and requirement carries on where the last run stopped")
     ap.add_argument("--no-floor", action="store_true", help="Don't report to the Factory Floor")
     args = ap.parse_args(argv)
 
@@ -110,7 +113,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.pr_mode:
         config.pr.mode = args.pr_mode
     elif args.create_repo and not args.fake_agents:
-        config.pr.mode = "github"  # every task as a real pull request in the new repo
+        # Push mode: the factory's own bot identity authors every commit and merge. (`github` mode merges
+        # through the logged-in account, which can look like a person saved work.) Ask for it with --pr-mode github.
+        config.pr.mode = "push"
     if args.base_branch:
         config.pr.base_branch = args.base_branch
     if args.hands_off:
@@ -140,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         floor = Floor.from_env(args.floor_url, log=state.log, usage=state.usage_report)
     issues_from = args.issues_from or ("upstream" if args.create_repo else "origin")
     report = Pipeline(repo, inputs, config, agents, state, clock, floor, issues=not args.no_issues,
-                      issues_remote=issues_from, pages=not args.no_pages).run()
+                      issues_remote=issues_from, pages=not args.no_pages, fresh=args.fresh).run()
     print(f"report: {report}")
     return 0
 

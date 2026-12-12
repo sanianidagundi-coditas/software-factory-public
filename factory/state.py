@@ -29,6 +29,12 @@ class State:
         self._usage_lock = threading.Lock()  # read by the floor heartbeat thread
         self._agent_calls = 0
 
+    def restore(self) -> None:
+        """Pick up the timeline, assumptions and decisions of an earlier run of this repo (a restart)."""
+        self.timeline = self.load_json("timeline.json", []) or []
+        self.assumptions = self.load_json("assumptions.json", []) or []
+        self.decisions = self.load_json("decisions.json", []) or []
+
     # --- log ---------------------------------------------------------------
     def log(self, message: str, *, milestone: bool = False) -> None:
         line = f"{now_iso()} {message}"

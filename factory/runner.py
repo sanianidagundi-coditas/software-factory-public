@@ -139,6 +139,11 @@ def new_failures(baseline: dict | None, current: CommandResult) -> tuple[bool, l
     if after and not before:
         # Baseline failure was unparsed (e.g. build error); can't compare by name.
         return False, []
+    # Names could not be compared: fall back to the counts ("3 failed" before, "5 failed" now).
+    base_failed = parse_counts(baseline.get("output", ""))[1]
+    now_failed = parse_counts(current.output)[1]
+    if base_failed is not None and now_failed is not None and now_failed > base_failed:
+        return True, [f"(failing tests went from {base_failed} to {now_failed})"]
     return False, []
 
 
@@ -189,3 +194,37 @@ def parse_counts(output: str) -> tuple[int | None, int | None]:
     if go:
         return go.count("PASS"), go.count("FAIL")
     return None, None
+
+
+# Output that says the environment (not the code) is broken: a database or service that is not running.
+_ENV_BROKEN = re.compile(
+    r"ECONNREFUSED|connection refused|could not connect to (?:server|database)|Can't connect to|"
+    r"password authentication failed|ENOTFOUND|getaddrinfo|Connection to .{1,60} refused|"
+    r"OperationalError|database system is (?:starting up|not yet accepting)|no pg_hba|"
+    r"Cannot connect to the Docker daemon|docker daemon is not running|error during connect|"
+    r"MongoNetworkError|MongoServerSelectionError|Redis connection .{0,40}(?:refused|failed)|"
+    r"command not found|is not recognized as an internal or external command|ModuleNotFoundError|"
+    r"Cannot find module|ERR_MODULE_NOT_FOUND", re.I)
+
+
+def setup_problems(baseline: dict, commands: dict | None = None) -> list[str]:
+    """Why the starting point is not trustworthy. [] = fine.
+
+    A failing install or db_setup means the environment is broken. A failing build or test run only counts
+    when its output points at the environment (connection refused, missing module): a genuinely red test
+    suite is a baseline the factory can work with."""
+    problems: list[str] = []
+    for name in ("install", "db_setup"):
+        b = baseline.get(name) or {}
+        if b.get("command") and b.get("exit_code") != 0:
+            why = "timed out" if b.get("timed_out") else f"exit {b.get('exit_code')}"
+            problems.append(f"{name} (`{b['command']}`) did not succeed ({why}): "
+                            f"{tail_lines(b.get('output', ''), 6).strip()[:400]}")
+    for name in ("build", "typecheck", "test_all"):
+        b = baseline.get(name) or {}
+        if b.get("command") and b.get("exit_code") != 0:
+            m = _ENV_BROKEN.search(strip_ansi(b.get("output", "")))
+            if m:
+                problems.append(f"{name} (`{b['command']}`) fails because of the environment, not the code: "
+                                f"{m.group(0)!r}")
+    return problems

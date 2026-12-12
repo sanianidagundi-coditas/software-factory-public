@@ -81,6 +81,16 @@ class Config:
     # No human input at all: open questions take the planner's default at once (still recorded in
     # decisions.json and FACTORY.md as "factory default"). Also set by --hands-off.
     hands_off: bool = False
+    # Look for new GitHub issues this often (seconds) in the background, also while a task is running.
+    # They are queued, acknowledged on the issue at once and planned at the next safe point. 0 = off.
+    issue_poll_s: float = 60.0
+    # A broken starting point (install fails, database not running) makes every later "no new failures"
+    # check meaningless, so stop and say so instead of building on it.
+    stop_on_broken_setup: bool = True
+    # Before saying `done`: clone the delivered repo fresh into a temp folder, install, build and test.
+    fresh_clone_check: bool = True
+    # Undo the newest merged tasks when the final test run is worse than the baseline.
+    revert_on_regression: bool = True
 
     def role(self, name: str) -> RoleConfig:
         return self.roles.get(name) or RoleConfig()
@@ -125,8 +135,8 @@ class Config:
             cfg.ask_human = False
         if cfg.backend not in ("openai", "claude"):
             raise ValueError("backend must be 'openai' or 'claude'")
-        if cfg.pr.mode not in ("auto", "github", "local"):
-            raise ValueError("pr.mode must be auto, github or local")
+        if cfg.pr.mode not in ("auto", "push", "github", "local"):
+            raise ValueError("pr.mode must be auto, push, github or local")
         return cfg
 
 

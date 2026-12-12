@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
+import os
 import shutil
+import stat
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,13 +19,13 @@ from . import repo as R
 from . import report_page
 from . import secrets_guard
 from .agents import AgentError
-from .browser import Browser
+from .browser import Browser, BrowserError
 from .clock import Clock
 from .config import Config
 from .floor import STAGES, Floor, https_repo_url
 from .human import Human
 from .issues import IssueWatcher, as_change_request
-from .runner import CommandResult, new_failures, parse_counts, run
+from .runner import CommandResult, new_failures, parse_counts, run, setup_problems
 from .state import State
 from .vcs import DeliveryError, LocalFlow, PushFlow, branch_name, make_flow
 
@@ -45,11 +49,20 @@ class TaskFailed(Exception):
     pass
 
 
+class SetupBroken(RuntimeError):
+    """The starting point (install, database, ...) is broken, so no later check can be trusted."""
+
+
+def _force_remove(func, path, _exc) -> None:  # Windows: git leaves read-only files
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
 class Pipeline:
     def __init__(self, repo: Path, inputs: Inputs, config: Config, agents: AgentRunner,
                  state: State, clock: Clock, floor: Floor | None = None,
                  issues: IssueWatcher | None | bool = True, human: Human | None = None,
-                 issues_remote: str = "origin", pages: bool = True, gh=None):
+                 issues_remote: str = "origin", pages: bool = True, gh=None, fresh: bool = False):
         self.repo = repo
         self.inp = inputs
         self.cfg = config
@@ -81,6 +94,16 @@ class Pipeline:
         self.pages = pages  # publish docs/report/ with GitHub Pages when the repo is on GitHub
         self.page_url = ""
         self._gh = gh  # injectable `gh` for tests
+        self.fresh = fresh  # True = ignore the saved state of an earlier run in this repo
+        self.resumed = False  # True = carried on from .factory/ of an earlier run
+        self.req_hash = hashlib.sha256(inputs.requirement.encode()).hexdigest()
+        self.completed = False  # the pipeline ran to its end (not crashed, not interrupted)
+        self.browser: Browser | None = None
+        self.browser_status = ""  # what the browser checks are doing; never left empty after discover
+        self.browser_final = ""  # result of the factory's own click-through at the end
+        self.fresh_clone: dict | None = None  # result of the clean download-and-run check
+        self._saved_issues_seen: set[int] = set()
+        self.reverted: list[str] = []  # tasks undone because they made the tests worse
 
     # ------------------------------------------------------------------ run
     def run(self) -> Path:
@@ -88,6 +111,7 @@ class Pipeline:
         report = self.state.dir / "FACTORY.md"
         try:
             try:
+                self.try_resume()
                 self.preflight()
                 self.discover()
                 self.make_plan()
@@ -104,15 +128,96 @@ class Pipeline:
                     report = self.watch_for_issues() or report
                 except Exception as e:
                     self.state.log(f"issue watch stopped: {type(e).__name__}: {e}", milestone=True)
+            self.completed = True
+            self.save_resume("complete")
         finally:
             self.stop_servers()
-            # Compulsory for the Factory Floor, even if the report itself crashed.
+            if self.issues:
+                self.issues.stop_polling()
+            # `done` only when the work really finished; otherwise `stuck` (a last `blocked` heartbeat).
+            # The organisers take the finish time from the first `done`, so a wrong one cannot be undone.
             try:
-                message = self.done_message()
+                problem = self.stuck_reason()
             except Exception as e:
-                message = f"finished ({type(e).__name__} while summarising)"
-            self.floor.done(message)
+                problem = f"{type(e).__name__} while checking the result: {e}"
+            if problem:
+                self.state.log(f"NOT DONE: {problem}", milestone=True)
+                self.floor.stuck(problem)
+            else:
+                try:
+                    message = self.done_message()
+                except Exception as e:
+                    message = f"finished ({type(e).__name__} while summarising)"
+                self.floor.done(message)
         return report
+
+    def stuck_reason(self) -> str:
+        """Empty when the work is really finished; otherwise why the factory must not say `done`."""
+        if self.stopped:
+            return f"stopped early: {self.stopped}"[:180]
+        if not self.completed:
+            return "the run was interrupted before it finished"
+        tasks = self.plan.get("tasks", [])
+        if not tasks:
+            return "no tasks were planned"
+        if P.count(self.plan, "done") == 0:
+            return f"no task could be merged ({P.count(self.plan, 'blocked')} blocked)"
+        if self.final_tests and self.final_tests.command:
+            regressed, names = new_failures(self.baseline.get("test_all"), self.final_tests)
+            if regressed:
+                return f"the final test run is worse than before the run: {', '.join(names[:3])}"[:180]
+        if self.fresh_clone and self.fresh_clone.get("problems"):
+            return f"a clean clone does not install/build/test: {self.fresh_clone['problems'][0]}"[:180]
+        return ""
+
+    # --------------------------------------------------------------- resume
+    def save_resume(self, phase: str = "running") -> None:
+        """What a restart needs besides plan.json, repo_profile.json and baseline.json."""
+        try:
+            self.state.save_json("resume.json", {
+                "phase": phase, "req_hash": self.req_hash, "requirement": self.inp.requirement,
+                "change_request": self.change_request, "cr_hash": self._cr_hash, "base_sha": self.base_sha,
+                "issue_tasks": {str(k): v for k, v in self.issue_tasks.items()},
+                "issues_seen": sorted(self.issues.seen | {i["number"] for i in self.issues._queue}) if self.issues else [],
+                "issues_closed": sorted(self.issues_closed), "coverage": self.coverage,
+                "reverted": self.reverted,
+            })
+        except Exception as e:
+            self.state.log(f"could not save resume state: {e}")
+
+    def try_resume(self) -> None:
+        """A restart carries on from .factory/: finished tasks stay finished, discovery is not repeated."""
+        if self.fresh:
+            self.state.log("--fresh: ignoring the saved state of an earlier run")
+            return
+        saved = self.state.load_json("resume.json")
+        plan = self.state.load_json("plan.json")
+        profile = self.state.load_json("repo_profile.json")
+        baseline = self.state.load_json("baseline.json")
+        if not (saved and plan and plan.get("tasks") and profile and baseline):
+            return
+        if saved.get("req_hash") != self.req_hash:
+            self.state.log("a saved run exists but for a different requirement; starting fresh", milestone=True)
+            return
+        for t in plan["tasks"]:
+            if t.get("status") not in ("done", "blocked"):  # todo, half-done, deferred for time: try again
+                t["status"] = "todo"
+                t.pop("deferred_reason", None)
+        self.plan, self.profile, self.baseline = plan, profile, baseline
+        self.inp.requirement = saved.get("requirement") or self.inp.requirement
+        self.change_request = saved.get("change_request", "")
+        self._cr_hash = saved.get("cr_hash", "")
+        self.base_sha = saved.get("base_sha", "")
+        self.issue_tasks = {int(k): v for k, v in (saved.get("issue_tasks") or {}).items()}
+        self.issues_closed = set(saved.get("issues_closed") or [])
+        self.coverage = saved.get("coverage") or []
+        self.reverted = saved.get("reverted") or []
+        self._saved_issues_seen = set(saved.get("issues_seen") or [])
+        self.state.restore()
+        self.resumed = True
+        done = P.count(plan, "done")
+        self.state.log(f"RESUMING the earlier run: {done}/{len(plan['tasks'])} tasks already merged, "
+                       "scout/baseline/plan are not repeated", milestone=True)
 
     def cleanup_after_crash(self) -> None:
         """Don't leave half-done task changes or branches behind."""
@@ -158,14 +263,20 @@ class Pipeline:
     # ------------------------------------------------------------ preflight
     def preflight(self) -> None:
         self.stage("preflight", "Preflight: checking the repo, git identity and delivery mode")
+        if self.resumed:  # a crash can leave half a task behind: discard it, finished work is committed
+            R.reset_to(self.repo, R.head(self.repo))
         if not R.is_clean(self.repo):
             raise RuntimeError("Working tree is not clean; commit or stash your changes first.")
         secrets_guard.exclude_secret_files(self.repo)  # .env, keys: never staged by `git add -A`
         self.flow = make_flow(self.repo, self.cfg.pr, self.state.dir / "prs", log=self.state.log)
         self.flow.sync_base()
-        self.base_sha = R.head(self.repo)
+        self.base_sha = self.base_sha if self.resumed and self.base_sha else R.head(self.repo)
         self.state.save_json("run.json", {"base_branch": self.flow.base, "base_sha": self.base_sha,
                                           "delivery": self.flow.name})
+        if self.flow.name == "github":
+            self.state.log("WARNING: delivery mode 'github' merges pull requests through the logged-in GitHub "
+                           "account, so merges show that person. Use pr.mode = push (the default with a remote) "
+                           "when only the factory may save work.", milestone=True)
         self.state.log(f"preflight ok: {self.flow.name} PR flow into '{self.flow.base}' "
                        f"from {self.base_sha[:8]}", milestone=True)
         self.record_environment()
@@ -177,8 +288,12 @@ class Pipeline:
                            else IssueWatcher.for_repo(self.repo, self.state.log, remote=self.issues_remote))
         elif isinstance(self._issues_arg, IssueWatcher):
             self.issues = self._issues_arg
-        if self.issues:
+        if self.issues and self.resumed:
+            self.issues.seen |= self._saved_issues_seen  # new ones are planned by the build loop
+            existing = []
+        elif self.issues:
             existing = self.issues.new_issues()
+        if self.issues:
             if existing:
                 self.inp.requirement += ("\n\n## GitHub issues already open (part of this work)\n\n"
                                          + as_change_request(existing))
@@ -188,6 +303,7 @@ class Pipeline:
                     self.issues.comment(i["number"], "The software factory picked this up as part of the main "
                                         "requirement. Progress: `factory-logs/plan.json` on the base branch.")
             self.state.log(f"issues: watching GitHub issues ({len(existing)} open at start)", milestone=True)
+            self.issues.start_polling(self.cfg.issue_poll_s, self.on_new_issues)
 
     def record_environment(self) -> None:
         """Tool versions for the trail; warnings for what the JS stack needs. Never fails the run."""
@@ -209,7 +325,21 @@ class Pipeline:
                 self.state.log("WARNING: the repo uses pnpm but pnpm is not installed", milestone=True)
 
     # ------------------------------------------------------------- discover
+    def on_new_issues(self, fresh: list[dict]) -> None:
+        """Called from the issue poller thread: a new issue turned up while the factory was busy."""
+        nums = ", ".join(f"#{i['number']}" for i in fresh)
+        self.state.log(f"issues: new {nums} found while working; queued for the next safe point", milestone=True)
+        self.floor.set(now=f"new GitHub issue {nums} queued: planned right after the current step")
+        if self.issues:
+            for i in fresh:
+                self.issues.comment(i["number"], "Seen by the software factory. It is queued and will be planned "
+                                    "at the next safe point (when the current step is merged).")
+
     def discover(self) -> None:
+        if self.resumed:
+            self.stage("scout", "Resuming: scout and baseline from the earlier run are reused")
+            self.after_baseline()
+            return
         self.state.log("phase 1: discover", milestone=True)
         self.stage("scout", "Scout: finding the stack and the build/test commands")
         profile = self._agent("scout", {
@@ -235,12 +365,33 @@ class Pipeline:
             if name == "test_all":
                 self.report_tests(res)
         self.state.save_json("baseline.json", self.baseline)
+        self.after_baseline()
+        self.check_setup()
+
+    def check_setup(self) -> None:
+        """A broken starting point (install fails, database not running) makes every later "no new failures"
+        check meaningless: the tests are already failing, so breakage looks normal. Stop and say so."""
+        problems = setup_problems(self.baseline)
+        if not problems:
+            return
+        self.state.save_json("setup_problems.json", problems)
+        banner = "SETUP IS BROKEN: " + " | ".join(problems)
+        self.state.log("WARNING: " + banner, milestone=True)
+        if self.cfg.stop_on_broken_setup:
+            raise SetupBroken(banner[:600] + ". Fix the environment (start the database, install tools) and "
+                              "restart: the factory resumes where it stopped.")
+        self.state.log("stop_on_broken_setup is off: carrying on, but 'no new failures' checks are unreliable",
+                       milestone=True)
+
+    def after_baseline(self) -> None:
         self.setup_browser()
         self.ui_rules = R.ui_rules(self.repo)
         if self.ui_rules:
             self.state.save_text("ui_rules.md", self.ui_rules)
-            self.state.log("found UI library rules for agents; every planner/builder/reviewer gets them",
-                           milestone=True)
+            self.state.log(f"found UI library rules for agents ({len(self.ui_rules)} chars, whole files); "
+                           "every planner/builder/fixer/reviewer gets them", milestone=True)
+        if self.resumed:
+            return
         # Installs can create files (venvs, caches, lockfile updates) - keep them out of task commits.
         untracked = R.git(self.repo, "ls-files", "--others", "--exclude-standard", "--directory").splitlines()
         if untracked:
@@ -254,20 +405,43 @@ class Pipeline:
         self.state.log("baseline recorded: " + self.baseline_summary(), milestone=True)
 
     def setup_browser(self) -> None:
+        """Turn the real-browser check on. Never skipped silently: a skip is logged as a WARNING, shown on
+        the floor, saved in .factory/browser.json and written into FACTORY.md."""
         cmds = self.profile.get("commands", {})
         serve, url = (cmds.get("serve") or "").strip(), (cmds.get("web_url") or "").strip()
+        how = "scout"
+        if not (serve and url.startswith("http")):
+            g_serve, g_url = R.guess_serve(self.repo)
+            if g_serve:
+                serve, url, how = g_serve, g_url, "guessed from package.json"
+        if not (serve and url.startswith("http")):
+            return self.browser_skipped("the scout found no serve command / web URL and none could be guessed "
+                                        "(if this project has no web UI, ignore this)")
+        if importlib.util.find_spec("playwright") is None:
+            return self.browser_skipped("Playwright is not installed "
+                                        "(pip install playwright && python -m playwright install chromium)")
+        self.browser = Browser(self.repo, [serve], url, self.state.dir / "screenshots", log=self.state.log)
         toolbox = getattr(getattr(self.agents, "agent", None), "toolbox", None)
-        if not (serve and url.startswith("http") and toolbox is not None):
-            self.state.log("browser checks off (no serve command / web URL, or not the open-model backend)")
-            return
-        toolbox.browser = Browser(self.repo, [serve], url, self.state.dir / "screenshots", log=self.state.log)
-        self.state.log(f"browser checks on: `{serve}` -> {url}", milestone=True)
+        if toolbox is not None:
+            toolbox.browser = self.browser
+        self.browser_status = f"on: `{serve}` -> {url} ({how})"
+        self.state.save_json("browser.json", {"enabled": True, "serve": serve, "url": url, "source": how,
+                                              "agents_can_use_it": toolbox is not None})
+        self.state.log(f"browser checks on: `{serve}` -> {url} ({how})", milestone=True)
+
+    def browser_skipped(self, reason: str) -> None:
+        self.browser = None
+        self.browser_status = f"SKIPPED: {reason}"
+        self.state.save_json("browser.json", {"enabled": False, "reason": reason})
+        self.state.log(f"WARNING: BROWSER CHECKS ARE OFF: {reason}", milestone=True)
+        self.floor.set(now=f"WARNING: browser checks off: {reason}")
 
     def stop_servers(self) -> None:
         toolbox = getattr(getattr(self.agents, "agent", None), "toolbox", None)
-        if toolbox is not None and getattr(toolbox, "browser", None) is not None:
+        browsers = [b for b in (self.browser, getattr(toolbox, "browser", None)) if b is not None]
+        for b in {id(b): b for b in browsers}.values():
             try:
-                toolbox.browser.stop()
+                b.stop()
             except Exception as e:
                 self.state.log(f"could not stop the app servers: {e}")
 
@@ -295,6 +469,11 @@ class Pipeline:
 
     # ----------------------------------------------------------------- plan
     def make_plan(self) -> None:
+        if self.resumed:
+            self.stage("plan", "Resuming: the saved plan is reused")
+            self.save_plan()
+            self.save_design()
+            return
         self.state.log("phase 2: plan", milestone=True)
         self.stage("plan", "Planner: splitting the requirement into tasks")
         raw = self._agent("planner", self.planner_values())
@@ -356,6 +535,7 @@ class Pipeline:
         self.state.save_json("plan.json", self.plan)
         tasks = self.plan.get("tasks", [])
         self.floor.progress(sum(t.get("status") == "done" for t in tasks), len(tasks))
+        self.save_resume("running")
 
     # ----------------------------------------------------------- build loop
     def build_loop(self) -> None:
@@ -600,6 +780,7 @@ class Pipeline:
                 "MAX_ATTEMPTS": self.cfg.fixer_attempts,
                 "PREVIOUS_ATTEMPTS": "\n".join(attempts) or "(none)",
                 "DESIGN": P.design_md(self.plan),
+                "UI_RULES": self.ui_rules or "(none found)",
             })
             if fix.get("environment_issue", "").strip():
                 raise TaskFailed(f"Environment issue: {fix['environment_issue']}")
@@ -720,7 +901,7 @@ class Pipeline:
                 self.build_loop()
                 report = self.write_report()
                 continue
-            time.sleep(min(30.0, max(0.0, end - time.monotonic())))
+            time.sleep(min(max(5.0, self.cfg.issue_poll_s / 2), max(0.0, end - time.monotonic())))
         return report
 
     def close_finished_issues(self) -> None:
@@ -739,6 +920,17 @@ class Pipeline:
     # ---------------------------------------------------------------- final
     def final_check(self) -> None:
         self.state.log("phase 4: final check", milestone=True)
+        before = len(self.plan["tasks"])
+        self.check_issues()  # anything that arrived while the last task ran
+        if len(self.plan["tasks"]) > before:
+            self.build_loop()
+        self.review_everything()
+        self.undo_regressions()
+        self.save_resume("final")
+        self.verify_fresh_clone()
+        self.browser_click_through()
+
+    def review_everything(self) -> None:
         self.stage("final-review", "Final review: full test run and requirement coverage check")
         cmd = self.profile.get("commands", {}).get("test_all", "")
         self.final_tests = run(cmd, self.repo, self.cfg.command_timeout_s)
@@ -773,6 +965,156 @@ class Pipeline:
         if any(t["status"] == "done" for t in self.plan["tasks"] if t["id"] in new_ids):
             self.coverage.append({"id": "-", "status": "partly_met",
                                   "evidence": "Gap tasks ran after this coverage check; see plan status."})
+
+    # ------------------------------------------------- tests must not get worse
+    def undo_regressions(self) -> None:
+        """If the final test run is worse than the baseline, undo the newest merged tasks one by one
+        (re-running the tests each time) until it is no longer worse. A task that breaks the existing
+        tests costs more than the task is worth."""
+        cmd = self.profile.get("commands", {}).get("test_all", "")
+        if not (self.cfg.revert_on_regression and cmd and self.final_tests and self.flow):
+            return
+        for _ in range(3):
+            regressed, names = new_failures(self.baseline.get("test_all"), self.final_tests)
+            if not regressed:
+                return
+            self.state.log(f"final tests are worse than the baseline: {names[:5]}", milestone=True)
+            culprit = next((t for t in reversed(self.plan["tasks"])
+                            if t["status"] == "done" and t.get("commit") and t["id"] not in self.reverted), None)
+            if culprit is None or not self.revert_task(culprit):
+                return
+            self.stage("final-review", f"Final review: tests again after undoing {culprit['id']}")
+            self.final_tests = run(cmd, self.repo, self.cfg.command_timeout_s)
+            self.report_tests(self.final_tests)
+            self.state.log(f"final tests after undoing {culprit['id']}: {self.final_tests.summary()}",
+                           milestone=True)
+
+    def revert_task(self, task: dict) -> bool:
+        """Undo one merged task through a delivered revert commit. False when it could not be undone."""
+        assert self.flow is not None
+        tid, sha = task["id"], task["commit"]
+        branch = branch_name("revert", tid, task["title"])
+        start_sha = self.flow.start(branch)
+        self.current_branch = branch
+        try:
+            parents = R.git(self.repo, "rev-list", "--parents", "-n", "1", sha).split()
+            args = ["revert", "--no-edit"] + (["-m", "1"] if len(parents) > 2 else []) + [sha]
+            R.git(self.repo, *args)
+            done = self.flow.deliver(branch, f"revert({tid}): {task['title']}",
+                                     f"Undoes {tid}: it made the existing tests fail "
+                                     f"(final run was worse than the baseline).\n\n"
+                                     "_Opened automatically by the software factory._", "")
+        except (R.GitError, DeliveryError) as e:
+            self.flow.abandon(branch, start_sha)
+            self.current_branch = ""
+            self.state.log(f"could not undo {tid}: {e}", milestone=True)
+            return False
+        self.current_branch = ""
+        task["status"] = "blocked"
+        task["blocked_reason"] = "undone after the merge: it made the existing tests fail"
+        task["revert_commit"] = done.merge_sha
+        self.reverted.append(tid)
+        self.save_plan()
+        self.state.log(f"{tid} undone ({done.merge_sha[:8]}): it made the existing tests fail", milestone=True)
+        self.floor.set(now=f"{tid} undone: it broke the existing tests")
+        return True
+
+    # ------------------------------------------- what a stranger would see
+    def verify_fresh_clone(self) -> None:
+        """Download the delivered repo like a judge, then install, build and test it in an empty folder.
+        The working folder has leftovers (node_modules, caches, .env) that can hide a broken setup."""
+        if not (self.cfg.fresh_clone_check and self.flow):
+            self.state.log("fresh-clone check is off in the config", milestone=True)
+            return
+        if self.clock.remaining() < 120:
+            self.state.log("WARNING: no time left for the fresh-clone check; it was NOT run", milestone=True)
+            self.fresh_clone = {"skipped": "no time left"}
+            return
+        self.stage("final-review", "Fresh clone: downloading the repo into an empty folder, then install/build/test")
+        if isinstance(self.flow, PushFlow):
+            self.flow.push_base()  # a stranger gets what is on the remote
+        origin = R.git(self.repo, "remote", "get-url", "origin", check=False)
+        source = origin if origin and self.flow.name != "local" else str(self.repo)
+        tmp = Path(tempfile.mkdtemp(prefix="factory-fresh-"))
+        dest = tmp / "clone"
+        result: dict = {"source": "origin" if source == origin else "local repository", "commands": {}, "problems": []}
+        try:
+            try:
+                R.clone(source, dest, os.environ.get("GITHUB_TOKEN", ""))
+                R.git(dest, "checkout", "-q", self.flow.base)
+            except R.GitError as e:
+                result.pop("problems")
+                result["skipped"] = f"could not download the repo: {str(e)[:200]}"
+                self.state.log(f"WARNING: fresh-clone check NOT run: {result['skipped']}", milestone=True)
+                return
+            cmds = self.profile.get("commands", {})
+            t = self.cfg.command_timeout_s
+            for name in ("install", "db_setup", "build", "test_all"):
+                if not cmds.get(name):
+                    continue
+                res = run(cmds[name], dest, t)
+                if not res.ok and name != "test_all":
+                    res = run(cmds[name], dest, t)  # once more: a flaky download is not a broken repo
+                result["commands"][name] = res.to_dict()
+                base = self.baseline.get(name) or {}
+                self.state.log(f"fresh clone {name}: {res.summary()}")
+                if name == "test_all":
+                    regressed, names = new_failures(base, res)
+                    if regressed:
+                        result["problems"].append(f"tests fail in a clean clone: {names[:3]}")
+                elif not res.ok and base.get("exit_code") == 0:
+                    result["problems"].append(f"`{cmds[name]}` fails in a clean clone: "
+                                              f"{R.tail_lines(res.output, 4).strip()[:200]}")
+        finally:
+            shutil.rmtree(tmp, onerror=_force_remove)
+            self.state.save_json("fresh_clone.json", result)
+            self.fresh_clone = result
+        ok = not result.get("problems")
+        self.state.log("fresh clone check: " + ("PASSED" if ok else "FAILED: " + "; ".join(result["problems"])),
+                       milestone=True)
+
+    def browser_click_through(self) -> None:
+        """The factory opens the app in a browser itself at the end (agents may not have). Never silent."""
+        if self.browser is None:
+            self.browser_final = f"NOT RUN: {self.browser_status or 'browser checks were never set up'}"
+            self.state.log(f"WARNING: final browser check {self.browser_final}", milestone=True)
+            return
+        self.stage("final-review", "Browser: opening the app in a real browser and taking a screenshot")
+        try:
+            out = self.browser.check("/")
+        except Exception as e:  # app would not start, Chromium missing, ...
+            out = f"BROWSER CHECK FAILED\n{type(e).__name__}: {str(e)[:600]}"
+        finally:
+            self.stop_servers()
+        self.state.save_text("browser_final_check.txt", out)
+        self.browser_final = out.splitlines()[0] if out else "no output"
+        self.state.log(f"final browser check: {self.browser_final}", milestone=True)
+        if "FAILED" in self.browser_final:
+            self.state.log("WARNING: the app did not pass a real-browser check; see "
+                           "factory-logs/browser_final_check.txt", milestone=True)
+
+    def checks_section(self) -> str:
+        """What the factory itself verified at the end, in plain words, for FACTORY.md."""
+        lines = ["## Checks run by the factory itself", ""]
+        fc = self.fresh_clone
+        if fc is None:
+            lines.append("- Fresh clone (download, install, build, test in an empty folder): not run.")
+        elif fc.get("skipped"):
+            lines.append(f"- Fresh clone: NOT run ({fc['skipped']}).")
+        else:
+            ran = ", ".join(f"{k} {'pass' if v.get('exit_code') == 0 else 'FAIL'}" for k, v in fc["commands"].items())
+            lines.append(f"- Fresh clone from the {fc['source']}: " + ("PASSED" if not fc["problems"] else
+                         "FAILED (" + "; ".join(fc["problems"]) + ")") + f" [{ran or 'no commands'}].")
+        lines.append(f"- Real browser: setup {self.browser_status or 'not set up'}; "
+                     f"final click-through {self.browser_final or 'not run'}.")
+        if self.reverted:
+            lines.append(f"- Undone because they broke the existing tests: {', '.join(self.reverted)}.")
+        base = self.state.load_json("setup_problems.json")
+        if base:
+            lines.append("- Setup problems found at the start: " + " | ".join(base))
+        if self.resumed:
+            lines.append("- This run was resumed after a restart; finished tasks were kept, not redone.")
+        return "\n".join(lines)
 
     def final_values(self) -> dict[str, object]:
         stat = R.git(self.repo, "diff", "--stat", self.base_sha, "HEAD")
@@ -868,7 +1210,7 @@ class Pipeline:
         except AgentError as e:
             self.state.log(f"reporter failed, using fallback report: {e}")
             text = fallback
-        text = secrets_guard.redact(str(text))
+        text = secrets_guard.redact(str(text).rstrip() + "\n\n" + self.checks_section() + "\n")
         slug = R.github_slug(R.git(self.repo, "remote", "get-url", "origin", check=False))
         if self.pages and slug and self.flow and self.flow.name != "local":
             self.page_url = report_page.pages_url(slug)

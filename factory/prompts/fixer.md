@@ -6,6 +6,9 @@ TASK:
 DESIGN (the contract; a fix must keep to it):
 {{DESIGN}}
 
+UI LIBRARY RULES SHIPPED WITH THE PROJECT'S DEPENDENCIES (may be empty; a fix to a screen must keep to them, and never restyle library components):
+{{UI_RULES}}
+
 CHANGES MADE SO FAR (git diff):
 {{DIFF}}
 

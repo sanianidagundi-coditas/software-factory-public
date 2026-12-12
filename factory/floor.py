@@ -119,6 +119,32 @@ class Floor:
                 time.sleep(1)
         self.log("floor: could not deliver `done`; it is compulsory, send it by hand if the server is back")
 
+    def stuck(self, message: str) -> None:
+        """The run did NOT finish (crash, broken setup, regression we could not undo). Never sends `done`:
+        the organisers take the finish time from the first `done`, and a restart could not take it back.
+        Stops the heartbeat and sends a last `blocked` heartbeat so the board shows why."""
+        if self._done:
+            return
+        self._done = True
+        self._stop.set()
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout=self.timeout + 2)
+        if not self.enabled:
+            return
+        with self._lock:
+            self._snap["status"] = "blocked"
+            self._snap["agents_active"] = 0
+            self._snap["now"] = f"STUCK: {message}"[:MAX_TEXT]
+            body = {"type": "heartbeat", **self._snapshot_locked()}
+        for attempt in range(1, self.done_tries + 1):
+            if self._post(body, force=True):
+                self.log(f"floor: stuck sent, `done` NOT sent ({message[:80]})")
+                return
+            if attempt < self.done_tries:
+                time.sleep(1)
+        self.log("floor: could not deliver the `blocked` heartbeat; `done` was NOT sent")
+
     # -------------------------------------------------------------- updates
     def set(self, *, stage: str | None = None, status: str | None = None, now: str | None = None) -> None:
         with self._lock:

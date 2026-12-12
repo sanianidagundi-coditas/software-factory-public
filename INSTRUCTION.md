@@ -91,7 +91,7 @@ From here the factory works alone. Do not edit files or commit in the target rep
 
 **Questions.** With `--hands-off` there are none: skip this paragraph. Without it, when the spec is unclear, the console shows a framed `THE FACTORY HAS A QUESTION` with a default answer, and the status screen shows `waiting_on_human`. Type an answer and press Enter, or just press Enter (or wait 5 minutes) to accept the default. Answering is the only input the factory needs from you.
 
-**Status screen.** With `FACTORY_FLOOR_URL` and `FACTORY_TOKEN` set, the factory sends its stages at the start, a heartbeat every minute (stage, what it is doing, tests, tokens) and `done` at the end, even after a crash.
+**Status screen.** With `FACTORY_FLOOR_URL` and `FACTORY_TOKEN` set, the factory sends its stages at the start, a heartbeat every minute (stage, what it is doing, tests, tokens) and `done` at the end only when the work really finished (after a crash or a failed final check it sends a `blocked` heartbeat `STUCK: <reason>` instead, so the finish time is not locked in wrongly; fix and restart, the factory resumes where it stopped).
 
 **Git.** Each finished task is a merge commit `Merge branch 'feat/tN-...'` on the base branch, followed by a `chore(factory): logs up to TN` commit, so the trail on GitHub grows with the work.
 

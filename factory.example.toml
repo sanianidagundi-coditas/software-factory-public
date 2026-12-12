@@ -8,6 +8,10 @@ git_name = "Software Factory Bot"                              # every commit an
 git_email = "software-factory-bot@users.noreply.github.com"
 ask_human = true            # ask the planner's open questions in the console (Floor shows waiting_on_human)
 human_timeout_s = 300       # then go on with the planner's default answer
+issue_poll_s = 60           # look for new GitHub issues this often, also while a task runs (0 = off)
+stop_on_broken_setup = true # stop (and say STUCK) when install/db is broken at the start
+fresh_clone_check = true    # before `done`: clone, install, build, test in an empty folder
+revert_on_regression = true # undo newest merged tasks if the final tests are worse than the baseline
 
 [llm]
 # Default: the organizers' endpoint, URL from LLM_BASE_URL in .env (one model, 131k-token context,
